@@ -117,7 +117,7 @@ function event() {
 
 function mockChrome() {
   const state = { domains: [], rules: [], alarms: new Map(), failRules: false, failStorage: false,
-    tabs: new Map(), tabReads: 0, tabUpdates: [] };
+    tabs: new Map(), tabReads: 0, tabUpdates: [], scripts: [], scriptWrites: 0, failScripts: false };
   const changed = event();
   const api = {
     runtime: {
@@ -150,7 +150,7 @@ function mockChrome() {
           if (dailyPainting) { state.dailyPainting = structuredClone(dailyPainting); return; }
           const oldValue = state.domains;
           state.domains = structuredClone(domains);
-          changed.emit({ domains: { oldValue, newValue: domains } }, "local");
+          api.storage.onChanged.emit({ domains: { oldValue, newValue: domains } }, "local");
         }
       }
     },
@@ -168,6 +168,25 @@ function mockChrome() {
         if (state.failRules) throw new Error("Rules unavailable");
         state.rules = [...state.rules.filter(rule => !removeRuleIds.includes(rule.id)), ...structuredClone(addRules)];
       }
+    },
+    scripting: {
+      async getRegisteredContentScripts({ ids }) {
+        if (state.failScripts) throw new Error("Scripts unavailable");
+        return structuredClone(state.scripts.filter(script => ids.includes(script.id)));
+      },
+      async registerContentScripts(scripts) {
+        state.scriptWrites++;
+        for (const script of scripts) assert.ok(!state.scripts.some(value => value.id === script.id));
+        state.scripts.push(...structuredClone(scripts));
+      },
+      async updateContentScripts(scripts) {
+        state.scriptWrites++;
+        state.scripts = state.scripts.map(current => scripts.find(script => script.id === current.id) ?? current);
+      },
+      async unregisterContentScripts({ ids }) {
+        state.scriptWrites++;
+        state.scripts = state.scripts.filter(script => !ids.includes(script.id));
+      }
     }
   };
   function message(type, domain, sender = { id: api.runtime.id, url: api.runtime.getURL("popup.html") }, path) {
@@ -176,12 +195,18 @@ function mockChrome() {
       if (!responses.includes(true)) resolve(undefined);
     });
   }
-  return { api, state, message };
+  function navigation(url, sender) {
+    return new Promise(resolve => {
+      const responses = api.runtime.onMessage.emit({ type: "checkNavigation", url }, sender, resolve);
+      if (!responses.includes(true)) resolve(undefined);
+    });
+  }
+  return { api, state, message, navigation };
 }
 
 for (const namespace of ["chrome", "browser"]) {
 test(`${namespace}: background enforces addition cooldowns and recovers across wakes`, async t => {
-  const { api, state, message } = mockChrome();
+  const { api, state, message, navigation } = mockChrome();
   const originalChrome = globalThis.chrome;
   const originalBrowser = globalThis.browser;
   const originalFetch = globalThis.fetch;
@@ -311,6 +336,9 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
 
   // A fresh module instance simulates a new worker, without startup/onInstalled events.
   api.runtime.onMessage = event();
+  api.runtime.onStartup = event();
+  api.runtime.onInstalled = event();
+  api.alarms.onAlarm = event();
   api.storage.onChanged = event();
   api.tabs.onUpdated = event();
   // Simulate persisted rules from the old Safari version before the worker wakes.
@@ -356,8 +384,27 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
     message("allowPath", "example.com", undefined, "/section/*"),
     message("allowPath", "example.com", undefined, "https://www.example.com/exact/")
   ]);
-  assert.ok(paths.every(response => response.ok));
+  assert.ok(paths.every(response => response.ok), JSON.stringify(paths));
   assert.deepEqual(state.domains[0].allowedPaths, ["/section/*", "/exact"]);
+  assert.equal(state.scripts.length, 2);
+  assert.deepEqual(state.scripts.map(script => script.world), ["ISOLATED", "MAIN"]);
+  assert.ok(state.scripts.every(script => script.runAt === "document_start" && !script.allFrames && script.persistAcrossSessions));
+  assert.ok(state.scripts.every(script => JSON.stringify(script.matches) === '["*://*.example.com/*"]'));
+  const writes = state.scriptWrites;
+  await message("list");
+  assert.equal(state.scriptWrites, writes, "unchanged settings do not re-register scripts");
+  state.scripts = []; // Safari clears dynamic registrations on extension updates.
+  api.runtime.onInstalled.emit();
+  await message("list");
+  assert.equal(state.scripts.length, 2, "reconcile restores missing registrations");
+  state.scripts[0].matches = ["*://*.other.org/*"];
+  await message("list");
+  assert.deepEqual(state.scripts[0].matches, ["*://*.example.com/*"], "reconcile repairs outdated script scopes");
+  state.failScripts = true;
+  assert.equal((await message("list")).ok, false, "script API failures are reported without breaking the queue");
+  state.failScripts = false;
+  api.alarms.onAlarm.emit({ name: "reconcile" });
+  assert.equal((await message("list")).ok, true);
   assert.equal(state.domains[0].addedAt, unchangedAddition, "path changes preserve the domain cooldown");
   assert.equal((await message("remove", "example.com")).ok, false);
   assert.equal((await message("allowPath", "example.com", undefined, "/section/*")).ok, false);
@@ -380,6 +427,15 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
   await message("list");
   assert.equal(state.tabReads, 0, "allowed/unrelated URL and title updates do not need tab API calls");
   const denied = "https://www.example.com/feed";
+  const contentSender = { id: api.runtime.id, frameId: 0, tab: { id: 1 }, url: allowed };
+  assert.deepEqual(await navigation(denied, contentSender), { ok: true, blocked: true, url: api.runtime.getURL("blocked.html") },
+    "Safari fallback checks the current URL even when sender and tab paths are stale");
+  assert.equal((await navigation(allowed, contentSender)).blocked, false);
+  for (const sender of [blockedSender, { ...contentSender, frameId: 1 }, { ...contentSender, id: "other-extension" }]) {
+    assert.equal(await navigation(denied, sender), undefined, "only this extension's top-frame scripts can check navigation");
+  }
+  assert.equal(await navigation("https://other.org/feed", contentSender), undefined);
+  assert.equal(await navigation(api.runtime.getURL("blocked.html"), contentSender), undefined);
   state.tabs.set(1, { url: denied });
   api.tabs.onUpdated.emit(1, { url: denied });
   await message("list");
@@ -395,6 +451,8 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
   assert.equal(state.tabUpdates.length, 1, "stale, pending, and closed tabs are left alone");
 
   await message("removeAllowedPath", "example.com", undefined, "/exact");
+  assert.deepEqual(state.scripts, [], "no scripts remain registered once there are no allowed paths");
+  assert.equal((await navigation(allowed, contentSender)).blocked, true, "an existing page uses the latest path policy");
   state.tabs.set(1, { url: allowed });
   api.tabs.onUpdated.emit(1, { url: allowed });
   await message("list");
@@ -407,7 +465,9 @@ test("manifest paths exist and the blocked page preserves the message without co
   const manifest = JSON.parse(await readFile(new URL("manifest.json", root), "utf8"));
   assert.equal(manifest.manifest_version, 3);
   assert.ok(manifest.permissions.includes("declarativeNetRequestWithHostAccess"));
+  assert.ok(manifest.permissions.includes("scripting"));
   for (const path of [manifest.background.service_worker, manifest.action.default_popup,
+    "navigation-watch.js", "navigation-bridge.js",
     ...manifest.web_accessible_resources[0].resources]) {
     assert.ok((await readFile(new URL(path, root))).length);
   }
