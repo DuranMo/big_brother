@@ -11,8 +11,7 @@
     previous = url;
     try {
       const result = await extension.runtime.sendMessage({ type: "checkNavigation", url });
-      // A late response must not redirect a newer, allowed navigation.
-      if (result?.ok && result.blocked && location.href === url) location.replace(result.url);
+      // The background verifies the live frame URL and performs the redirect.
       if (!result?.ok && previous === url) previous = undefined;
     } catch {
       if (previous === url) previous = undefined;

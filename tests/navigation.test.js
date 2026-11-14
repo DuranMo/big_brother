@@ -33,17 +33,17 @@ function fixture(namespace = "browser") {
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
-const blocked = { ok: true, blocked: true, url: "safari-web-extension://test/blocked.html" };
+const blocked = { ok: true, redirected: true };
 
 for (const namespace of ["browser", "chrome"]) {
 test(`${namespace}: page-world History changes reach the isolated bridge without polling`, async () => {
   const page = fixture(namespace);
   assert.equal(page.requests.length, 1, "check the initial URL");
-  page.requests.shift().resolve({ ok: true, blocked: false });
+  page.requests.shift().resolve({ ok: true, redirected: false });
   await tick();
   assert.equal(page.history.pushState({}, "", "/section/2"), "native return value");
   assert.equal(page.requests[0].message.url, "https://example.com/section/2");
-  page.requests.shift().resolve({ ok: true, blocked: false });
+  page.requests.shift().resolve({ ok: true, redirected: false });
   await tick();
   assert.deepEqual(page.redirects, []);
   page.history.replaceState({}, "", "/feed");
@@ -51,7 +51,7 @@ test(`${namespace}: page-world History changes reach the isolated bridge without
   assert.equal(page.requests[0].message.url, "https://example.com/feed");
   page.requests.shift().resolve(blocked);
   await tick();
-  assert.deepEqual(page.redirects, [blocked.url]);
+  assert.deepEqual(page.redirects, [], "the page never assigns an extension URL; background owns navigation");
   assert.throws(() => page.history.pushState({}, "", "https://other.org/"), /SecurityError/);
   assert.equal(page.requests.length, 0, "a failed History call sends no event");
   const original = page.history.pushState;
@@ -62,13 +62,13 @@ test(`${namespace}: page-world History changes reach the isolated bridge without
 });
 }
 
-test("late responses, history traversal, restored pages, and message failures are handled", async () => {
+test("bridge reports history traversal and restored pages, survives failures, and never redirects locally", async () => {
   const page = fixture();
-  page.requests.shift().resolve({ ok: true, blocked: false });
+  page.requests.shift().resolve({ ok: true, redirected: false });
   page.history.pushState({}, "", "/feed");
   const oldRequest = page.requests.shift();
   page.history.replaceState({}, "", "/section/2");
-  page.requests.shift().resolve({ ok: true, blocked: false });
+  page.requests.shift().resolve({ ok: true, redirected: false });
   oldRequest.resolve(blocked);
   await tick();
   assert.deepEqual(page.redirects, [], "a late blocked response cannot redirect a newly allowed URL");
@@ -81,7 +81,7 @@ test("late responses, history traversal, restored pages, and message failures ar
   assert.equal(page.requests[0].message.url, page.location.href);
   page.requests.shift().resolve(blocked);
   await tick();
-  assert.deepEqual(page.redirects, [blocked.url]);
+  assert.deepEqual(page.redirects, []);
 
   page.window.dispatchEvent(new Event("pageshow"));
   assert.equal(page.requests.length, 1, "BFCache restoration always checks the latest policy");
@@ -92,7 +92,7 @@ test("late responses, history traversal, restored pages, and message failures ar
   page.requests.shift().resolve({ ok: false });
   await tick();
   page.window.dispatchEvent(new Event("hashchange"));
-  page.requests.shift().resolve({ ok: true, blocked: false });
+  page.requests.shift().resolve({ ok: true, redirected: false });
   await tick();
-  assert.equal(page.redirects.length, 1);
+  assert.equal(page.redirects.length, 0);
 });

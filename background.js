@@ -15,6 +15,7 @@ const RETRY_ALARM = "reconcile";
 let queue = Promise.resolve();
 let navigationCheck = () => false;
 let navigationSignature;
+const redirectingTabs = new Set();
 
 // Every event uses the same queue, so simultaneous popup requests cannot lose writes.
 function enqueue(task) {
@@ -132,6 +133,31 @@ async function handleMessage(message) {
   }
 }
 
+async function redirectNavigation(tabId, url) {
+  if (redirectingTabs.has(tabId) || !navigationCheck(url)) return false;
+  const blockedURL = extension.runtime.getURL("blocked.html");
+  let tab;
+  try { tab = await extension.tabs.get(tabId); } catch { return false; }
+  if (tab.url === blockedURL || (tab.pendingUrl && tab.pendingUrl !== url)) return false;
+  // Safari's tab URL can lag behind History API changes. Read the actual frame
+  // URL instead, and ignore stale events or a tab that has navigated elsewhere.
+  const frames = await extension.scripting.executeScript({
+    target: { tabId, frameIds: [0] },
+    func: () => location.href
+  });
+  if (frames.find(frame => frame.frameId === 0)?.result !== url) return false;
+  // Navigate from the extension, rather than assigning an extension URL from a
+  // website's content script. Both navigation guards use this single path.
+  redirectingTabs.add(tabId);
+  try {
+    await extension.tabs.update(tabId, { url: blockedURL });
+  } catch (error) {
+    redirectingTabs.delete(tabId);
+    throw error;
+  }
+  return true;
+}
+
 extension.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "checkNavigation" && sender.id === extension.runtime.id &&
       sender.frameId === 0 && Number.isInteger(sender.tab?.id)) {
@@ -141,8 +167,8 @@ extension.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const url = new URL(message.url);
       if (!["http:", "https:"].includes(url.protocol) || url.origin !== new URL(sender.url).origin) return false;
     } catch { return false; }
-    enqueue(() => ({ blocked: navigationCheck(message.url), url: extension.runtime.getURL("blocked.html") })).then(
-      result => sendResponse({ ok: true, ...result }),
+    enqueue(() => redirectNavigation(sender.tab.id, message.url)).then(
+      redirected => sendResponse({ ok: true, redirected }),
       () => sendResponse({ ok: false })
     );
     return true;
@@ -176,16 +202,13 @@ extension.storage.onChanged.addListener((changes, area) => {
 
 // Fast path for browsers that report in-page URL changes through tab updates.
 extension.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  // The tab event and content script can report the same change. Keep a single
+  // navigation in flight until it finishes, even if Safari reports a stale URL.
+  if (changeInfo.status === "complete") redirectingTabs.delete(tabId);
   const url = changeInfo.url;
   if (!url || !/^https?:\/\//i.test(url)) return;
-  enqueue(async () => {
-    if (!navigationCheck(url)) return;
-    // The user may already have navigated elsewhere or closed the tab.
-    let tab;
-    try { tab = await extension.tabs.get(tabId); } catch { return; }
-    if (tab.url !== url || (tab.pendingUrl && tab.pendingUrl !== url)) return;
-    await extension.tabs.update(tabId, { url: extension.runtime.getURL("blocked.html") });
-  });
+  enqueue(() => redirectNavigation(tabId, url));
 });
+extension.tabs.onRemoved.addListener(tabId => { redirectingTabs.delete(tabId); });
 // Runs on every worker wake, including wakes after missing alarms or a restart.
 enqueue(reconcile);

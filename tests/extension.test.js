@@ -117,7 +117,8 @@ function event() {
 
 function mockChrome() {
   const state = { domains: [], rules: [], alarms: new Map(), failRules: false, failStorage: false,
-    tabs: new Map(), tabReads: 0, tabUpdates: [], scripts: [], scriptWrites: 0, failScripts: false };
+    tabs: new Map(), frameURLs: new Map(), tabReads: 0, tabUpdates: [], scripts: [], scriptWrites: 0,
+    failScripts: false, failExecute: false, failUpdate: false };
   const changed = event();
   const api = {
     runtime: {
@@ -127,12 +128,14 @@ function mockChrome() {
     },
     tabs: {
       onUpdated: event(),
+      onRemoved: event(),
       async get(tabId) {
         state.tabReads++;
         if (!state.tabs.has(tabId)) throw new Error("Tab closed");
         return structuredClone(state.tabs.get(tabId));
       },
       async update(tabId, update) {
+        if (state.failUpdate) throw new Error("Navigation rejected");
         state.tabUpdates.push({ tabId, ...update });
         Object.assign(state.tabs.get(tabId), update);
         api.tabs.onUpdated.emit(tabId, update);
@@ -170,6 +173,12 @@ function mockChrome() {
       }
     },
     scripting: {
+      async executeScript({ target, func }) {
+        assert.deepEqual(target.frameIds, [0]);
+        assert.equal(typeof func, "function");
+        if (state.failExecute) throw new Error("Cannot access this frame");
+        return [{ frameId: 0, result: state.frameURLs.get(target.tabId) ?? state.tabs.get(target.tabId)?.url }];
+      },
       async getRegisteredContentScripts({ ids }) {
         if (state.failScripts) throw new Error("Scripts unavailable");
         return structuredClone(state.scripts.filter(script => ids.includes(script.id)));
@@ -341,6 +350,7 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
   api.alarms.onAlarm = event();
   api.storage.onChanged = event();
   api.tabs.onUpdated = event();
+  api.tabs.onRemoved = event();
   // Simulate persisted rules from the old Safari version before the worker wakes.
   state.rules = [{
     id: 1, priority: 1,
@@ -428,20 +438,46 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
   assert.equal(state.tabReads, 0, "allowed/unrelated URL and title updates do not need tab API calls");
   const denied = "https://www.example.com/feed";
   const contentSender = { id: api.runtime.id, frameId: 0, tab: { id: 1 }, url: allowed };
-  assert.deepEqual(await navigation(denied, contentSender), { ok: true, blocked: true, url: api.runtime.getURL("blocked.html") },
-    "Safari fallback checks the current URL even when sender and tab paths are stale");
-  assert.equal((await navigation(allowed, contentSender)).blocked, false);
+  state.frameURLs.set(1, denied);
+  assert.deepEqual(await navigation(denied, contentSender), { ok: true, redirected: true },
+    "Safari fallback redirects from the background even when sender and tab paths are stale");
+  assert.deepEqual(state.tabUpdates, [{ tabId: 1, url: api.runtime.getURL("blocked.html") }]);
+  assert.equal((await navigation(denied, contentSender)).redirected, false, "duplicate guards cannot navigate a tab already redirected");
+  const originalURL = state.tabs.get(1).url;
+  state.tabs.get(1).url = allowed;
+  assert.equal((await navigation(denied, contentSender)).redirected, false, "suppress duplicate navigation even when Safari reports the old tab URL");
+  state.tabs.get(1).url = originalURL;
+  api.tabs.onUpdated.emit(1, { status: "complete" });
+  assert.equal((await navigation(allowed, contentSender)).redirected, false);
+  state.tabs.set(1, { url: denied });
+  state.frameURLs.set(1, allowed);
+  assert.equal((await navigation(denied, contentSender)).redirected, false, "read the live frame to reject stale blocked messages");
+  state.frameURLs.set(1, denied);
+  state.tabs.set(1, { url: allowed, pendingUrl: "https://other.org/" });
+  assert.equal((await navigation(denied, contentSender)).redirected, false, "leave a pending navigation alone");
+  state.tabs.set(1, { url: allowed });
+  state.failExecute = true;
+  assert.equal((await navigation(denied, contentSender)).ok, false, "frame access errors reach the bridge without breaking the queue");
+  state.failExecute = false;
+  state.failUpdate = true;
+  assert.equal((await navigation(denied, contentSender)).ok, false);
+  state.failUpdate = false;
+  assert.equal((await navigation(denied, contentSender)).redirected, true, "a failed tab update cannot permanently suppress redirects");
+  api.tabs.onUpdated.emit(1, { status: "complete" });
+  state.frameURLs.delete(1);
   for (const sender of [blockedSender, { ...contentSender, frameId: 1 }, { ...contentSender, id: "other-extension" }]) {
     assert.equal(await navigation(denied, sender), undefined, "only this extension's top-frame scripts can check navigation");
   }
   assert.equal(await navigation("https://other.org/feed", contentSender), undefined);
   assert.equal(await navigation(api.runtime.getURL("blocked.html"), contentSender), undefined);
+  state.tabUpdates = [];
   state.tabs.set(1, { url: denied });
   api.tabs.onUpdated.emit(1, { url: denied });
   await message("list");
   assert.deepEqual(state.tabUpdates, [{ tabId: 1, url: api.runtime.getURL("blocked.html") }]);
 
   // An older queued URL event must not redirect a tab that has moved elsewhere.
+  api.tabs.onUpdated.emit(1, { status: "complete" });
   state.tabs.set(1, { url: allowed });
   api.tabs.onUpdated.emit(1, { url: denied });
   state.tabs.set(2, { url: denied, pendingUrl: allowed });
@@ -452,8 +488,8 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
 
   await message("removeAllowedPath", "example.com", undefined, "/exact");
   assert.deepEqual(state.scripts, [], "no scripts remain registered once there are no allowed paths");
-  assert.equal((await navigation(allowed, contentSender)).blocked, true, "an existing page uses the latest path policy");
   state.tabs.set(1, { url: allowed });
+  assert.equal((await navigation(allowed, contentSender)).redirected, true, "an existing page uses the latest path policy");
   api.tabs.onUpdated.emit(1, { url: allowed });
   await message("list");
   assert.equal(state.tabUpdates.length, 2, "editing paths refreshes the in-memory navigation policy");
