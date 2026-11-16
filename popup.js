@@ -50,15 +50,15 @@ function render(entries) {
     details.open = openDomains.has(entry.domain);
     const summary = document.createElement("summary");
     const paths = entry.allowedPaths ?? [];
-    summary.textContent = `Allowed paths (${paths.length})`;
+    summary.textContent = `Allowed paths & subdomains (${paths.length})`;
     details.append(summary);
     const pathForm = document.createElement("form");
     const pathInput = document.createElement("input");
-    pathInput.placeholder = "/section/*";
+    pathInput.placeholder = "/path/* or subdomain";
     pathInput.required = true;
     pathInput.autocomplete = "off";
     pathInput.spellcheck = false;
-    pathInput.setAttribute("aria-label", `Allowed path on ${entry.domain}`);
+    pathInput.setAttribute("aria-label", `Allowed path or subdomain on ${entry.domain}`);
     const allow = document.createElement("button");
     allow.type = "submit";
     allow.textContent = "Allow";
@@ -79,7 +79,7 @@ function render(entries) {
       remove.type = "button";
       remove.textContent = "Remove";
       remove.disabled = busy;
-      remove.setAttribute("aria-label", `Remove allowed path ${path} on ${entry.domain}`);
+      remove.setAttribute("aria-label", `Remove allowed exception ${path} on ${entry.domain}`);
       remove.addEventListener("click", () => mutate("removeAllowedPath", entry.domain, path));
       pathRow.append(text, remove);
       pathList.append(pathRow);

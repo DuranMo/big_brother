@@ -59,15 +59,29 @@ test("rules use domain boundaries and cannot redirect the extension itself", () 
   assertRulesFor(many, ["example.com", "example.org"]);
 });
 
-test("allowed paths normalize URLs, reject broad wildcards and stay on the blocked domain", () => {
+test("allowed paths and subdomains normalize and stay on the blocked domain", () => {
   for (const [value, expected] of [
     ["/section/", "/section"], [" /section/* ", "/section/*"],
-    ["https://www.example.com/section/*", "/section/*"], ["/a+b", "/a+b"], ["/", "/"]
+    ["https://www.example.com/section/*", "/section/*"], ["/a+b", "/a+b"], ["/", "/"],
+    ["links.example.com", "links.example.com"], [" LINKS.Example.com. ", "links.example.com"]
   ]) assert.equal(normalizeAllowedPath(value, "example.com"), expected);
   for (const value of ["", null, "/*", "*", "/foo*", "/foo/*/bar", "/**", "/foo?bar=1", "/foo#bar",
     "https://other.org/section/*", "//other.org/section/*", "https://example.com.evil.org/foo",
-    "https://user@example.com/foo", "https://example.com:8080/foo", "ftp://example.com/foo", "/foo\\bar"])
+    "https://user@example.com/foo", "https://example.com:8080/foo", "ftp://example.com/foo", "/foo\\bar",
+    "example.com", "other.org", "example.com.other.org", "*.example.com"])
     assert.throws(() => normalizeAllowedPath(value, "example.com"), undefined, String(value));
+});
+
+test("subdomain exceptions allow redirect links without unblocking other hosts", () => {
+  const rules = buildRules([{ domain: "example.com", allowedPaths: ["links.example.com"] }, { domain: "example.org" }]);
+  const shouldBlock = createNavigationCheck(rules);
+  for (const url of ["https://links.example.com/?u=https%3A%2F%2Fexample.org%2F&e=signature",
+    "http://LINKS.EXAMPLE.COM/redirect?u=anything", "https://links.example.com.:8443/path"])
+    { assert.equal(shouldBlock(url), false, url); assert.ok(matchesRequest(rules, url, "main_frame", "allowAllRequests"), url); }
+  for (const url of ["https://example.com/", "https://www.example.com/", "https://other.links.example.com/", "https://example.org/"])
+    { assert.equal(shouldBlock(url), true, url); assert.ok(!matchesRequest(rules, url, "main_frame", "allowAllRequests"), url); }
+  for (const url of ["https://links.example.com.other.org/", "https://links.example.com@other.org/", "https://other.org/?u=https://links.example.com/"])
+    assert.ok(!matchesRequest(rules, url, "main_frame", "allowAllRequests"), url);
 });
 
 test("path allow rules have priority without allowing neighboring paths or unrelated domains", () => {
@@ -493,6 +507,14 @@ test(`${namespace}: background enforces addition cooldowns and recovers across w
   api.tabs.onUpdated.emit(1, { url: allowed });
   await message("list");
   assert.equal(state.tabUpdates.length, 2, "editing paths refreshes the in-memory navigation policy");
+
+  assert.equal((await message("allowPath", "example.com", undefined, "links.example.com")).ok, true);
+  api.runtime.onStartup.emit();
+  await message("list");
+  assert.deepEqual(state.domains[0].allowedPaths, ["links.example.com"]);
+  assert.equal(createNavigationCheck(state.rules)("https://links.example.com/?u=https%3A%2F%2Fother.org"), false);
+  await message("removeAllowedPath", "example.com", undefined, "links.example.com");
+  assert.equal(createNavigationCheck(state.rules)("https://links.example.com/"), true);
 });
 }
 

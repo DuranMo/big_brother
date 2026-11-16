@@ -32,9 +32,14 @@ export function normalizeDomain(input) {
 
 export function normalizeAllowedPath(input, domain) {
   if (typeof input !== "string" || !input.trim() || /\s|\\/.test(input.trim())) {
-    throw new Error("Enter a path such as /section/* or a URL on this domain.");
+    throw new Error("Enter a path, a URL on this domain, or a subdomain.");
   }
   const value = input.trim();
+  if (!value.startsWith("/") && !/^https?:\/\//i.test(value)) {
+    const subdomain = normalizeDomain(value);
+    if (!subdomain.endsWith(`.${domain}`)) throw new Error(`Enter a subdomain of ${domain}.`);
+    return subdomain;
+  }
   const prefix = value.endsWith("/*");
   if (value.replace(/\/\*$/, "").includes("*") || (!value.startsWith("/") && !/^https?:\/\//i.test(value))) {
     throw new Error("Use a path with an optional /* at the end.");
@@ -87,6 +92,7 @@ export function buildRules(entries) {
         }
       },
       ...allowedPaths.map(pattern => {
+        const isSubdomain = !pattern.startsWith("/");
         const prefix = pattern.endsWith("/*");
         const path = escapeRegex(prefix ? pattern.slice(0, -2) : pattern);
         const suffix = prefix ? "(/[^?#]*)?([?#].*)?$" : pattern === "/" ? "([?#].*)?$" : "/?([?#].*)?$";
@@ -95,8 +101,10 @@ export function buildRules(entries) {
           priority: 2,
           action: { type: "allowAllRequests" },
           condition: {
-            regexFilter: `^https?://${authority}${path}${suffix}`,
-            isUrlFilterCaseSensitive: true,
+            regexFilter: isSubdomain
+              ? `^https?://([^/?#]*@)?${escapeRegex(pattern)}\\.?(:[0-9]+)?([/?#].*)?$`
+              : `^https?://${authority}${path}${suffix}`,
+            isUrlFilterCaseSensitive: !isSubdomain,
             resourceTypes: ["main_frame"]
           }
         };

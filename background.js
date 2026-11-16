@@ -113,11 +113,11 @@ async function handleMessage(message) {
     }
     entries = entries.filter(entry => entry.domain !== domain);
   } else {
-    if (!existing) throw new Error("Add the domain before editing its allowed paths.");
+    if (!existing) throw new Error("Add the domain before editing its exceptions.");
     const path = normalizeAllowedPath(message.path, domain);
     let allowedPaths = existing.allowedPaths ?? [];
     if (message.type === "allowPath") {
-      if (allowedPaths.includes(path)) throw new Error("That path is already allowed.");
+      if (allowedPaths.includes(path)) throw new Error("That exception is already allowed.");
       allowedPaths = [...allowedPaths, path];
     } else {
       allowedPaths = allowedPaths.filter(value => value !== path);
