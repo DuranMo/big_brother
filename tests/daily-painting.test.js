@@ -6,7 +6,7 @@ import { createDailyPainting, localDateKey, selectDailyArtwork, isDrawnArtwork }
 
 const catalog = [1, 2, 3].map(id => ({
   id, title: `Painting ${id}`, artist: "An artist", date: "1900",
-  image: `https://openaccess-cdn.clevelandart.org/test/${id}.jpg`,
+  image: `https://openaccess-cdn.clevelandart.org/test/${id}_web.jpg`,
   description: "", fact: "", license: "CC0"
 }));
 catalog[1] = {
@@ -217,6 +217,12 @@ test("blocked page keeps metadata on image failure, rotates at midnight and surv
   assert.equal(elements["painting-fact"].hidden, true);
   assert.equal(elements["painting-context"].hidden, true);
   assert.equal(elements["painting-measurements"].hidden, true);
+  assert.equal(elements.painting.src, catalog[0].image.replace("_web.jpg", "_print.jpg"), "load the higher-resolution JPEG, including for persisted artwork");
+  elements.painting.onerror();
+  assert.equal(elements.painting.src, catalog[0].image, "retry the original image if the print JPEG is unavailable");
+  assert.equal(elements["image-fallback"].hidden, true, "wait for the original image before showing the error");
+  elements.painting.onload();
+  assert.equal(elements.painting.hidden, false, "the original image remains usable when the print JPEG fails");
   elements.painting.onerror();
   assert.equal(elements.painting.hidden, true);
   assert.equal(elements["image-fallback"].hidden, false);
@@ -224,12 +230,14 @@ test("blocked page keeps metadata on image failure, rotates at midnight and surv
   events.online();
   await new Promise(setImmediate);
   assert.equal(elements["painting-title"].textContent, "Painting 1", "reconnecting retries the same daily artwork");
+  assert.ok(elements.painting.src.endsWith("/1_print.jpg"), "reconnecting retries the higher-resolution source");
   elements.painting.onload();
   assert.equal(elements["image-fallback"].hidden, true);
   assert.equal(alarm.delay, 1000);
   timestamp += 1000;
   await alarm.handler();
   assert.equal(elements["painting-title"].textContent, "Painting 2");
+  assert.ok(elements.painting.src.endsWith("/2_print.jpg"), "the next day's artwork also uses the print source");
   assert.equal(elements["painting-description"].textContent, "A complete museum description.");
   assert.equal(elements["painting-fact"].textContent, "Did you know? A separate museum fact.");
   assert.equal(elements["painting-context"].textContent, "Sculpture · Japan, Muromachi period · Carved wood");

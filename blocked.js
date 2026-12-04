@@ -34,8 +34,17 @@ async function refresh() {
       fallback.hidden = true;
       image.alt = `${painting.title} — ${painting.artist}`;
       image.onload = () => { image.hidden = false; fallback.hidden = true; };
-      image.onerror = () => { image.hidden = true; fallback.hidden = false; };
-      image.src = painting.image;
+      image.onerror = () => {
+        if (image.src !== painting.image) {
+          image.src = painting.image;
+          return;
+        }
+        image.hidden = true;
+        fallback.hidden = false;
+      };
+      // CMA's matching print JPEGs are higher resolution. Derive the URL here
+      // so today's persisted artwork also upgrades without an API request.
+      image.src = painting.image.replace(/_web\.jpg$/, "_print.jpg");
       displayedDate = selection.date;
     } catch (error) {
       // The original message remains useful even if storage or the catalog fails.
